@@ -25,6 +25,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 
 from evals.pricing import Usage
@@ -33,6 +34,9 @@ from schema import BRIEF_SCHEMA, overclaiming
 
 TOOLS = "WebSearch,WebFetch"
 COUNTED_TOOLS = {"WebSearch": "search", "WebFetch": "fetch"}
+# The final write-up can run minutes with no tool calls; a quiet gap this long
+# gets a heartbeat line so a slow run is distinguishable from a hung one.
+HEARTBEAT_SECONDS = 30
 
 # Credentials the CLI would prefer over its own login. Stripping them is what
 # keeps a run on the subscription.
@@ -102,7 +106,8 @@ def _record_result(run: Run, result: dict) -> None:
 
 def _invoke(run: Run, *, system: str, prompt: str, cwd: str,
             resume: str | None = None, progress=None) -> dict:
-    """One CLI invocation, emitting a progress line per search or fetch.
+    """One CLI invocation, emitting a progress line per search or fetch, and a
+    heartbeat after HEARTBEAT_SECONDS without one.
 
     Searches and fetches are counted from the tool calls: the result's
     server_tool_use reports zero for CLI-side web tools.
@@ -114,38 +119,58 @@ def _invoke(run: Run, *, system: str, prompt: str, cwd: str,
     seen = {"search": 0, "fetch": 0}
     message_ids: set[str] = set()
     result = None
+    last = {"line": started, "event": started}
+    done = threading.Event()
+
+    def emit(text: str) -> None:
+        last["line"] = time.monotonic()
+        progress(f"[{last['line'] - started:5.0f}s] "
+                 f"{seen['search']:2d} searches {seen['fetch']:2d} fetches  {text}"[:120])
+
+    def heartbeat() -> None:
+        # Sleep until HEARTBEAT_SECONDS after the last line; a progress line in
+        # the meantime pushes the deadline back instead of triggering a beat.
+        while not done.wait(max(0.0, last["line"] + HEARTBEAT_SECONDS - time.monotonic())):
+            now = time.monotonic()
+            if now - last["line"] >= HEARTBEAT_SECONDS:
+                emit(f"working... last event {now - last['event']:.0f}s ago")
+
+    if progress:
+        threading.Thread(target=heartbeat, daemon=True).start()
     with tempfile.TemporaryFile(mode="w+", encoding="utf-8") as err:
         proc = subprocess.Popen(_command(run, system, resume), cwd=cwd, env=_env(),
                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                 stderr=err, text=True, encoding="utf-8")
         proc.stdin.write(prompt)
         proc.stdin.close()
-        for line in proc.stdout:
-            try:
-                event = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            run.responses.append(event)
-            kind = event.get("type")
-            if kind == "result":
-                result = event
-            if kind != "assistant":
-                continue
-            message = event.get("message") or {}
-            if message.get("id"):
-                message_ids.add(message["id"])
-            for block in message.get("content") or []:
-                key = COUNTED_TOOLS.get(block.get("name", "")) if block.get("type") == "tool_use" else None
-                if not key:
+        try:
+            for line in proc.stdout:
+                last["event"] = time.monotonic()
+                try:
+                    event = json.loads(line)
+                except json.JSONDecodeError:
                     continue
-                seen[key] += 1
-                if progress:
-                    args = block.get("input") or {}
-                    detail = args.get("query") or args.get("url") or ""
-                    progress(f"[{time.monotonic() - started:5.0f}s] "
-                             f"{seen['search']:2d} searches {seen['fetch']:2d} fetches  "
-                             f"{block['name']} {detail}"[:120])
-        proc.wait()
+                run.responses.append(event)
+                kind = event.get("type")
+                if kind == "result":
+                    result = event
+                if kind != "assistant":
+                    continue
+                message = event.get("message") or {}
+                if message.get("id"):
+                    message_ids.add(message["id"])
+                for block in message.get("content") or []:
+                    key = COUNTED_TOOLS.get(block.get("name", "")) if block.get("type") == "tool_use" else None
+                    if not key:
+                        continue
+                    seen[key] += 1
+                    if progress:
+                        args = block.get("input") or {}
+                        detail = args.get("query") or args.get("url") or ""
+                        emit(f"{block['name']} {detail}")
+            proc.wait()
+        finally:
+            done.set()
         err.seek(0)
         stderr = err.read().strip()
 
