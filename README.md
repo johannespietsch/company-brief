@@ -42,7 +42,7 @@ without paying for another research run. Print to PDF from the browser.
 
 Useful flags: `--backend cli|api` (default `cli`), `--stance SUPPLIER|DEMAND|DUAL` (default `DEMAND`), `--pages 2-5`
 (default 4), `--effort low..max` (default `high`), `--model opus|sonnet`,
-`--focus`, `--context`, `--no-retry`.
+`--focus`, `--context`, `--profile <outreach-profile.md>`, `--no-retry`.
 
 ---
 
@@ -60,6 +60,31 @@ Useful flags: `--backend cli|api` (default `cli`), `--stance SUPPLIER|DEMAND|DUA
 The stance defaults to `DEMAND` because its closing "implications for an external
 provider" section is the one that feeds a decision about what to offer them. Use
 `DUAL` when the company might also be a partner or a competitor.
+
+---
+
+## Who to write to, and what you offer
+
+Every brief carries a `contacts` field: 1-3 people who plausibly own the problem
+behind the strongest opening, each with `name`, `role`, `why_them`, `source_url`
+and `confidence`. It renders as a "Who to write to" table after the body.
+
+- **No source, no entry.** `source_url` is required, so the schema cannot express
+  an unsourced person. The prompt also forbids guessing a name from a role.
+- **No email addresses or phone numbers.** Find those by hand. A model guessing
+  them is exactly the overclaiming the rest of this tool guards against.
+- **Empty is allowed**, and the reason belongs in `unverified`. The guards warn on
+  an empty list and on a `source_url` that is not a URL.
+- `confidence` rates whether this is the right owner of the problem, not whether
+  the name is real.
+
+`--profile path/to/outreach-profile.md` steers the openings and the contact
+choice toward what you can actually offer. Only two sections of the file are
+read: the ones whose headings start with *What he's good at* and *What he's
+exploring*. Anything else in it, such as tone rules or "never say" lists, stays
+out of the research prompt. The prompt tells the model to use the profile as a
+lens, not as content, and to say when a company shows no opening for it. Leave
+the flag out for a neutral brief. The run log records which profile was used.
 
 ---
 
@@ -143,6 +168,11 @@ asked for. The estimate is measured off rendered box heights rather than word co
 tables and callouts cost far more than their word count suggests — and predicts the
 printed page count exactly across the calibration documents. If you are one or two lines
 over, dropping the least important block by hand is still easier than re-prompting.
+
+**Open a contact's source before you write to them.** In the first run with contacts, two
+of three people were sourced to the company's bare homepage rather than a team or press
+page. The schema checks that a URL is there, not that the page names the person. On the
+`cli` backend the model only sees a digest of each fetched page, so check twice there.
 
 **Long tables break across pages** with a repeating header, rather than being shunted whole
 onto the next sheet. If you restyle anything, re-run `tools/measure.py` — the estimator's
